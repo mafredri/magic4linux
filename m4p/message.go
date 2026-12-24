@@ -58,6 +58,9 @@ type Input struct {
 	Parameters struct {
 		KeyCode int  `json:"keyCode"`
 		IsDown  bool `json:"isDown"`
+		// CursorVisible is sent by the updated TV app: true when the TV's
+		// pointer was showing, so OK also arrives as a mouse click.
+		CursorVisible bool `json:"cursorVisible"`
 	} `json:"parameters"`
 }
 
@@ -73,12 +76,14 @@ type Coordinates struct {
 }
 
 type Mouse struct {
-	Type string `json:"type"` // mousedown, mouseup
+	Type   string `json:"type"`   // mousedown, mouseup
+	Button int    `json:"button"` // DOM button: 0 left, 1 middle, 2 right
 	Coordinates
 }
 
 type Wheel struct {
-	Delta int32 `json:"delta"`
+	Delta  float64 `json:"delta"`  // wheelDelta: +-120 per notch, positive is up (may be 0 on newer webOS)
+	DeltaY float64 `json:"deltaY"` // positive is down (sent by the updated TV app)
 	Coordinates
 }
 
@@ -103,7 +108,7 @@ func decode(b []byte) (Message, error) {
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&m); err != nil {
-		log.Printf("m4p: decode: bad data: %s", b)
+		log.Printf("m4p: decode: bad data (%d bytes): %v", len(b), err)
 		return Message{}, err
 	}
 

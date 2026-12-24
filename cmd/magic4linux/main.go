@@ -1,188 +1,228 @@
+// Command magic4linux turns the LG Magic Remote into a mouse and keyboard on
+// this Linux PC, using the magic4pc app running on the TV.
 package main
 
 import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"flag"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"os/signal"
 	"syscall"
 
 	"github.com/bendahl/uinput"
 
+	"github.com/mafredri/magic4linux/internal/mapping"
+	"github.com/mafredri/magic4linux/internal/vdev"
 	"github.com/mafredri/magic4linux/m4p"
 )
 
 const (
-	broadcastPort    = 42830
-	subscriptionPort = 42831
+	broadcastPort = 42830
+	// The TV app reports pointer positions in its own 1920x1080 space; the
+	// virtual touchpad maps that onto the whole desktop.
+	tvWidth, tvHeight = 1920, 1080
 )
 
 func main() {
+	tv := flag.String("tv", "", "only accept the TV at this IP address (recommended)")
+	debug := flag.Bool("debug", false, "log every message from the TV, including button presses")
+	flag.Parse()
+
+	var only net.IP
+	if *tv != "" {
+		if only = net.ParseIP(*tv); only == nil {
+			log.Fatalf("-tv %q is not an IP address", *tv)
+		}
+	} else {
+		log.Printf("no -tv given: the first TV that announces itself on the network is accepted")
+	}
+	m4p.Debug = *debug
+
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-
-	if err := run(ctx); err != nil {
-		panic(err)
+	if err := run(ctx, only); err != nil {
+		log.Fatal(err)
 	}
 }
 
-func run(ctx context.Context) error {
-	kbd, err := uinput.CreateKeyboard("/dev/uinput", []byte("magic4linux-keyboard"))
+type devices struct {
+	kbd uinput.Keyboard
+	ptr *vdev.Pointer // absolute pointer: position, buttons and wheel on one device
+}
+
+func run(ctx context.Context, only net.IP) error {
+	var d devices
+	var err error
+	if d.kbd, err = uinput.CreateKeyboard("/dev/uinput", []byte("magic4linux-keyboard")); err != nil {
+		return fmt.Errorf("create virtual keyboard (is /dev/uinput writable by you?): %w", err)
+	}
+	defer d.kbd.Close()
+	if d.ptr, err = vdev.NewPointer("magic4linux-pointer", tvWidth, tvHeight); err != nil {
+		return fmt.Errorf("create virtual pointer: %w", err)
+	}
+	defer d.ptr.Close()
+
+	disc, err := m4p.NewDiscoverer(broadcastPort, only)
 	if err != nil {
 		return err
 	}
-	defer kbd.Close()
+	defer disc.Close()
 
-	mouse, err := uinput.CreateMouse("/dev/uinput", []byte("magic4linux-mouse"))
-	if err != nil {
-		return err
-	}
-	defer mouse.Close()
-
-	tp, err := uinput.CreateTouchPad("/dev/uinput", []byte("magic4linux-touchpad"), 0, 1920, 0, 1080)
-	if err != nil {
-		return err
-	}
-	defer tp.Close()
-
-	d, err := m4p.NewDiscoverer(broadcastPort)
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-
+	log.Printf("waiting for the magic4pc app on the TV")
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
-
-		case dev := <-d.NextDevice():
-			err = connect(ctx, dev, kbd, mouse, tp)
-			if err != nil {
-				log.Printf("connect: %v", err)
+		case dev := <-disc.NextDevice():
+			if err := connect(ctx, dev, d); err != nil && ctx.Err() == nil {
+				log.Printf("disconnected: %v", err)
 			}
 		}
 	}
 }
 
-func connect(ctx context.Context, dev m4p.DeviceInfo, kbd uinput.Keyboard, mouse uinput.Mouse, tp uinput.TouchPad) error {
-	addr := fmt.Sprintf("%s:%d", dev.IPAddr, dev.Port)
-	log.Printf("connect: connecting to: %s", addr)
+// held tracks what is pressed, so a dropped connection never leaves a key or
+// button stuck down on the PC.
+type held struct {
+	keys    map[int]bool
+	buttons map[mapping.Kind]bool
+}
 
+func (h *held) releaseAll(d devices) {
+	for k := range h.keys {
+		_ = d.kbd.KeyUp(k)
+	}
+	for b := range h.buttons {
+		_ = button(d, b, false)
+	}
+	h.keys, h.buttons = map[int]bool{}, map[mapping.Kind]bool{}
+}
+
+func button(d devices, kind mapping.Kind, down bool) error {
+	switch kind {
+	case mapping.LeftButton:
+		return d.ptr.Button(vdev.BtnLeft, down)
+	case mapping.RightButton:
+		return d.ptr.Button(vdev.BtnRight, down)
+	case mapping.MiddleButton:
+		return d.ptr.Button(vdev.BtnMid, down)
+	}
+	return nil
+}
+
+func (h *held) apply(d devices, a mapping.Action, down bool) error {
+	switch a.Kind {
+	case mapping.None:
+		return nil
+	case mapping.Key:
+		if down {
+			h.keys[a.Key] = true
+			return d.kbd.KeyDown(a.Key)
+		}
+		delete(h.keys, a.Key)
+		return d.kbd.KeyUp(a.Key)
+	default:
+		if down {
+			h.buttons[a.Kind] = true
+		} else {
+			delete(h.buttons, a.Kind)
+		}
+		return button(d, a.Kind, down)
+	}
+}
+
+func connect(ctx context.Context, dev m4p.DeviceInfo, d devices) error {
+	addr := fmt.Sprintf("%s:%d", dev.IPAddr, dev.Port)
+	log.Printf("connecting to %s (%s)", addr, dev.Model)
 	client, err := m4p.Dial(ctx, addr)
 	if err != nil {
 		return err
 	}
 	defer client.Close()
+	log.Printf("connected")
+
+	h := &held{}
+	h.releaseAll(d)
+	defer h.releaseAll(d)
 
 	for {
 		m, err := client.Recv(ctx)
 		if err != nil {
 			return err
 		}
-
 		switch m.Type {
 		case m4p.InputMessage:
-			log.Printf("connect: got %s: %v", m.Type, m.Input)
-
-			// PoC Kodi keyboard mapping.
-			key := m.Input.Parameters.KeyCode
-			switch key {
-			case m4p.KeyWheelPressed:
-				key = uinput.KeyEnter
-			case m4p.KeyChannelUp:
-				key = uinput.KeyPageup
-			case m4p.KeyChannelDown:
-				key = uinput.KeyPagedown
-			case m4p.KeyLeft:
-				key = uinput.KeyLeft
-			case m4p.KeyUp:
-				key = uinput.KeyUp
-			case m4p.KeyRight:
-				key = uinput.KeyRight
-			case m4p.KeyDown:
-				key = uinput.KeyDown
-			case m4p.Key0:
-				key = uinput.Key0
-			case m4p.Key1:
-				key = uinput.Key1
-			case m4p.Key2:
-				key = uinput.Key2
-			case m4p.Key3:
-				key = uinput.Key3
-			case m4p.Key4:
-				key = uinput.Key4
-			case m4p.Key5:
-				key = uinput.Key5
-			case m4p.Key6:
-				key = uinput.Key6
-			case m4p.Key7:
-				key = uinput.Key7
-			case m4p.Key8:
-				key = uinput.Key8
-			case m4p.Key9:
-				key = uinput.Key9
-			case m4p.KeyRed:
-				key = uinput.KeyStop
-			case m4p.KeyGreen:
-				key = uinput.KeyPlaypause
-			case m4p.KeyYellow:
-				key = uinput.KeyZ
-			case m4p.KeyBlue:
-				key = uinput.KeyC
-			case m4p.KeyBack:
-				key = uinput.KeyBackspace
+			p := m.Input.Parameters
+			if err := h.apply(d, mapping.ForKey(p.KeyCode, p.CursorVisible), p.IsDown); err != nil {
+				log.Printf("key %d: %v", p.KeyCode, err)
 			}
-
-			if m.Input.Parameters.IsDown {
-				kbd.KeyDown(key)
-			} else {
-				kbd.KeyUp(key)
-			}
-		case m4p.RemoteUpdateMessage:
-			// log.Printf("connect: got %s: %s", m.Type, hex.EncodeToString(m.RemoteUpdate.Payload))
-
-			r := bytes.NewReader(m.RemoteUpdate.Payload)
-			var returnValue, deviceID uint8
-			var coordinate [2]int32
-			var gyroscope, acceleration [3]float32
-			var quaternion [4]float32
-			for _, fn := range []func() error{
-				func() error { return binary.Read(r, binary.LittleEndian, &returnValue) },
-				func() error { return binary.Read(r, binary.LittleEndian, &deviceID) },
-				func() error { return binary.Read(r, binary.LittleEndian, coordinate[:]) },
-				func() error { return binary.Read(r, binary.LittleEndian, gyroscope[:]) },
-				func() error { return binary.Read(r, binary.LittleEndian, acceleration[:]) },
-				func() error { return binary.Read(r, binary.LittleEndian, quaternion[:]) },
-			} {
-				if err := fn(); err != nil {
-					log.Printf("connect: %s decode failed: %v", m.Type, err)
-					break
-				}
-			}
-
-			x := coordinate[0]
-			y := coordinate[1]
-			// fmt.Println("Move mouse", x, y)
-			tp.MoveTo(x, y)
-
-			// log.Printf("connect: %d %d %#v %#v %#v %#v", returnValue, deviceID, coordinate, gyroscope, acceleration, quaternion)
 
 		case m4p.MouseMessage:
+			kind := mapping.LeftButton
+			switch m.Mouse.Button {
+			case 1:
+				kind = mapping.MiddleButton
+			case 2:
+				kind = mapping.RightButton
+			}
 			switch m.Mouse.Type {
 			case "mousedown":
-				tp.LeftPress()
+				err = h.apply(d, mapping.Action{Kind: kind}, true)
 			case "mouseup":
-				tp.LeftRelease()
+				err = h.apply(d, mapping.Action{Kind: kind}, false)
+			}
+			if err != nil {
+				log.Printf("mouse: %v", err)
 			}
 
 		case m4p.WheelMessage:
-			mouse.Wheel(false, m.Wheel.Delta)
+			if steps := mapping.WheelSteps(m.Wheel.Delta, m.Wheel.DeltaY); steps != 0 {
+				if err := d.ptr.Wheel(steps); err != nil {
+					log.Printf("wheel: %v", err)
+				}
+			}
 
-		default:
+		case m4p.RemoteUpdateMessage:
+			x, y, ok := coordinate(m.RemoteUpdate.Payload)
+			if ok && !glitch(x, y) {
+				_ = d.ptr.MoveTo(x, y)
+			}
 		}
 	}
+}
+
+// coordinate reads the pointer position from a remote_update payload, which
+// starts with returnValue (1 byte), deviceId (1 byte), then x and y (int32
+// little-endian), in the default filter order the client asks for.
+func coordinate(payload []byte) (x, y int32, ok bool) {
+	r := bytes.NewReader(payload)
+	var returnValue, deviceID uint8
+	var c [2]int32
+	if binary.Read(r, binary.LittleEndian, &returnValue) != nil ||
+		binary.Read(r, binary.LittleEndian, &deviceID) != nil ||
+		binary.Read(r, binary.LittleEndian, c[:]) != nil {
+		return 0, 0, false
+	}
+	return clamp(c[0], tvWidth), clamp(c[1], tvHeight), true
+}
+
+// glitch reports the sensor's occasional x=0 readings (seen on the real TV:
+// 0,0 / 0,99 / 0,625 / 0,769 between normal values), which would snap the
+// pointer to the left edge. A real pointer at the very left edge is still
+// reached at x=1.
+func glitch(x, y int32) bool { return x == 0 }
+
+func clamp(v, max int32) int32 {
+	if v < 0 {
+		return 0
+	}
+	if v > max {
+		return max
+	}
+	return v
 }

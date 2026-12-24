@@ -1,0 +1,14 @@
+# systemd user service. Install:
+#   cp magic4linux.service ~/.config/systemd/user/ && systemctl --user enable --now magic4linux
+# Replace 192.168.1.50 with your TV's address.
+[Unit]
+Description=LG Magic Remote as mouse and keyboard (magic4linux)
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/magic4linux -tv 192.168.1.50
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

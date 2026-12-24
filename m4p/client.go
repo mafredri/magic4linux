@@ -42,6 +42,9 @@ func WithFilters(filters ...string) func(*dialOptions) {
 	}
 }
 
+// Debug enables per-message logging.
+var Debug bool
+
 // Dial connects to a magic4pc server running in webOS.
 func Dial(ctx context.Context, addr string, opts ...DialOption) (*Client, error) {
 	o := dialOptions{
@@ -116,6 +119,12 @@ recvLoop:
 			continue
 		}
 
+		// Any message from the TV proves it is alive, not only keepalives.
+		select {
+		case c.serverKeepalive <- struct{}{}:
+		default:
+		}
+
 		switch m.Type {
 		case KeepAliveMessage:
 			// log.Printf("m4p: Client: recv: got %s", m.Type)
@@ -128,14 +137,11 @@ recvLoop:
 
 			goto recvLoop
 
-		case InputMessage:
-			log.Printf("m4p: Client: recv: got %s: %v", m.Type, m.Input)
-
-		case MouseMessage:
-			log.Printf("m4p: Client: recv: got %s: %v", m.Type, m.Mouse)
-
-		case WheelMessage:
-			log.Printf("m4p: Client: recv: got %s: %v", m.Type, m.Wheel)
+		case InputMessage, MouseMessage, WheelMessage:
+			// Not logged by default: a log of every button press is a keylog.
+			if Debug {
+				log.Printf("m4p: Client: recv: got %s", m.Type)
+			}
 
 		case RemoteUpdateMessage:
 			// log.Printf("m4p: Client: recv: got %s: %s", m.Type, hex.EncodeToString(m.RemoteUpdate.Payload))

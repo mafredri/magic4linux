@@ -1,0 +1,4 @@
+# Lets the logged-in desktop user create the virtual keyboard and mouse,
+# without root and without adding them to a group.
+# Install: sudo cp 70-magic4linux-uinput.rules /etc/udev/rules.d/ && sudo udevadm control --reload && sudo udevadm trigger --name-match=uinput
+KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"
